@@ -6,26 +6,24 @@ const cors = require("cors");
 const app = express();
 require("dotenv").config();
 
-const db = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: {
-    rejectUnauthorized: false,
-  },
-});
-
-db.connect()
-  .then(() => console.log("Supabase database connected"))
-  .catch((err) => console.log("DB connection failed:", err));
+const release = require('./release-config.cjs').releaseConfig();
+const localTest = release.local;
+const db = new Pool(release.pool);
 
 //const { load, save } = require("../pos-mobile/localStore");
 
 app.use(
   cors({
-    origin: "*",
+    origin: release.origins,
   }),
 );
 
-app.use(express.json());
+const auth = require("./auth.cjs").createAuth(db,{allowCashiers:localTest || process.env.POS_ENABLE_CASHIERS === "true"});
+const {cents,validateCheckoutAmounts,validateCheckoutPermissions}=require("./checkout-validation.cjs");
+app.use(auth.middleware);
+app.use("/login", express.json({limit:"8kb"}));
+app.use(["/add-product", "/update-product/:id"], express.json({ limit: "16mb" }));
+app.use(express.json({ limit: "4mb" }));
 
 const costCodeMap = {
   1: "F",
@@ -143,59 +141,7 @@ app.put("/customer/:id", async (req, res) => {
   }
 });
 
-app.post("/verify-admin-action", async (req, res) => {
-  try {
-    const {
-      pin,
-      biometricApproved,
-      action,
-      reason,
-      billId,
-      productId,
-      details,
-    } = req.body;
-
-    const ADMIN_PIN = process.env.ADMIN_OVERRIDE_PIN || "1234";
-
-    if (!pin && !biometricApproved) {
-      return res.json({ error: "Admin PIN or fingerprint required" });
-    }
-
-    if (!biometricApproved && String(pin) !== String(ADMIN_PIN)) {
-      return res.json({ error: "Invalid admin PIN" });
-    }
-
-    await db.query(
-      `
-      INSERT INTO audit_logs
-      (
-        action,
-        actor_role,
-        bill_id,
-        product_id,
-        reason,
-        details
-      )
-      VALUES ($1, $2, $3, $4, $5, $6)
-      `,
-      [
-        action || "admin_action",
-        biometricApproved ? "admin_biometric" : "admin_pin",
-        billId || null,
-        productId || null,
-        reason || null,
-        details ? JSON.stringify(details) : null,
-      ],
-    );
-
-    res.json({
-      verified: true,
-      message: "Admin verified",
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
-});
+app.post("/verify-admin-action", auth.approve);
 
 app.get("/bill-qr/:id", async (req, res) => {
   try {
@@ -659,6 +605,7 @@ app.get("/product-sales", async (req, res) => {
           COALESCE(p.category, '') AS category,
           COALESCE(p.subcategory, '') AS subcategory,
           bi.size,
+          bi.color, bi.variant_attributes,
           SUM(COALESCE(bi.qty, 1)) AS sold_qty,
           SUM(COALESCE(bi.returned_qty, 0)) AS returned_qty,
           SUM(COALESCE(bi.qty, 1)) - SUM(COALESCE(bi.returned_qty, 0)) AS net_qty,
@@ -715,7 +662,7 @@ app.get("/product-sales", async (req, res) => {
           p.gender,
           p.category,
           p.subcategory,
-          bi.size
+          bi.size, bi.color, bi.variant_attributes
       )
 
       SELECT
@@ -733,11 +680,11 @@ app.get("/product-sales", async (req, res) => {
         SUM(profit) AS "profit",
         STRING_AGG(
           CASE
-            WHEN size IS NOT NULL THEN size || ': ' || net_qty
+            WHEN size IS NOT NULL THEN size || CASE WHEN COALESCE(color,'') <> '' THEN ' / ' || color ELSE '' END || CASE WHEN coalesce(variant_attributes,'{}'::jsonb)<>'{}'::jsonb THEN ' / ' || (SELECT string_agg(key||': '||value, ' / ' ORDER BY key) FROM jsonb_each_text(variant_attributes)) ELSE '' END || ': ' || net_qty
             ELSE NULL
           END,
           ', '
-          ORDER BY size
+          ORDER BY size, color
         ) AS "sizeSummary"
       FROM variant_sales
       GROUP BY
@@ -904,6 +851,10 @@ app.get("/variants", async (req, res) => {
         v.id AS variant_id,
         v.product_id,
         v.size,
+        v.color,
+        v.color_hex,
+        v.attributes,
+        ${variantImageColorSQL},
         v.sku,
         COALESCE(v.price, p.price) AS price,
         COALESCE(v.cost, p.cost, 0) AS cost,
@@ -932,6 +883,10 @@ app.get("/variant-qr/:id", async (req, res) => {
         v.id AS variant_id,
         v.product_id,
         v.size,
+        v.color,
+        v.color_hex,
+        v.attributes,
+        ${variantImageColorSQL},
         v.sku,
         COALESCE(v.price, p.price) AS price,
         COALESCE(v.cost_code, p.cost_code) AS cost_code,
@@ -966,106 +921,28 @@ app.get("/variant-qr/:id", async (req, res) => {
   }
 });
 
-app.post("/add-variant-stock/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-    const { qty } = req.body;
-
-    const result = await db.query(
-      `
-      UPDATE product_variants
-      SET stock = stock + $1
-      WHERE id = $2
-      RETURNING *
-      `,
-      [Number(qty), id],
-    );
-
-    if (result.rows.length === 0) {
-      return res.json({ error: "Variant not found" });
-    }
-
-    res.json({
-      message: "Variant stock updated",
-      variant: result.rows[0],
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
+app.post("/add-variant-stock/:id",async(req,res)=>{
+ const client=await db.connect();try{const qty=nonnegativeNumber(req.body.qty,undefined,true);if(qty<=0)throw new Error('Quantity must be positive.');await client.query('BEGIN');
+ const found=await client.query('SELECT product_id FROM product_variants WHERE id=$1',[req.params.id]);if(!found.rows.length)throw new Error('Variant not found.');
+ const parent=await client.query('SELECT stock FROM products WHERE id=$1 FOR UPDATE',[found.rows[0].product_id]);if(!parent.rows.length)throw new Error('Product not found.');
+ const used=await client.query('SELECT coalesce(sum(stock),0) AS allocated FROM product_variants WHERE product_id=$1',[found.rows[0].product_id]);if(Number(used.rows[0].allocated)+qty>Number(parent.rows[0].stock))throw new Error('Quantity exceeds unallocated product stock.');
+ const updated=await client.query('UPDATE product_variants SET stock=coalesce(stock,0)+$1 WHERE id=$2 RETURNING *',[qty,req.params.id]);if(!updated.rows.length)throw new Error('Variant not found.');await client.query('COMMIT');res.json({message:'Variant stock updated',variant:updated.rows[0]});
+ }catch(err){await client.query('ROLLBACK');res.status(400).json({error:err.message});}finally{client.release();}
 });
 
-app.put("/update-variant/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-    const { size, sku, price, cost, stock } = req.body;
-
-    const sizeStock = Number(stock || 0);
-
-    const variantCheck = await db.query(
-      "SELECT product_id FROM product_variants WHERE id = $1",
-      [id],
-    );
-
-    if (variantCheck.rows.length === 0) {
-      return res.json({ error: "Variant not found" });
-    }
-
-    const productId = variantCheck.rows[0].product_id;
-
-    const productResult = await db.query(
-      "SELECT stock FROM products WHERE id = $1",
-      [productId],
-    );
-
-    const totalProductStock = Number(productResult.rows[0].stock || 0);
-
-    const usedResult = await db.query(
-      `
-      SELECT COALESCE(SUM(stock), 0) AS used_stock
-      FROM product_variants
-      WHERE product_id = $1
-        AND id <> $2
-      `,
-      [productId, id],
-    );
-
-    const usedStockOtherSizes = Number(usedResult.rows[0].used_stock || 0);
-    const newTotalSizeStock = usedStockOtherSizes + sizeStock;
-
-    if (newTotalSizeStock > totalProductStock) {
-      return res.json({
-        error:
-          "Size stock cannot exceed product total stock. Total stock: " +
-          totalProductStock +
-          ", already allocated: " +
-          usedStockOtherSizes,
-      });
-    }
-
-    const costCode = generateCostCode(cost);
-
-    const result = await db.query(
-      `
-      UPDATE product_variants
-      SET size = $1,
-          sku = $2,
-          price = $3,
-          cost = $4,
-          cost_code = $5,
-          stock = $6
-      WHERE id = $7
-      RETURNING *
-      `,
-      [size, sku || null, price || null, cost || 0, costCode, sizeStock, id],
-    );
-
-    res.json({
-      message: "Variant updated",
-      variant: result.rows[0],
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
+app.put("/update-variant/:id",async(req,res)=>{
+ const client=await db.connect();try{
+  await client.query('BEGIN');
+  const lookup=await client.query('SELECT product_id FROM product_variants WHERE id=$1',[req.params.id]);if(!lookup.rows.length)throw new Error('Variant not found.');
+  const parents=await client.query('SELECT * FROM products WHERE id=$1 FOR UPDATE',[lookup.rows[0].product_id]);if(!parents.rows.length)throw new Error('Product not found.');
+  const current=await client.query('SELECT * FROM product_variants WHERE id=$1 AND product_id=$2 FOR UPDATE',[req.params.id,parents.rows[0].id]);if(!current.rows.length)throw new Error('Variant not found.');
+  const old=current.rows[0];const v=parseVariant({...old,...req.body},parents.rows[0]);
+  const used=await client.query('SELECT coalesce(sum(stock),0) AS allocated FROM product_variants WHERE product_id=$1 AND id<>$2',[old.product_id,old.id]);if(Number(used.rows[0].allocated)+v.stock>Number(parents.rows[0].stock))throw new Error('Quantity exceeds unallocated product stock.');
+  // Existing IDs and option identity remain immutable. Create a new combination instead of relabeling existing stock.
+  if(v.size!==old.size||v.color!==old.color||JSON.stringify(Object.entries(v.attributes).sort())!==JSON.stringify(Object.entries(old.attributes||{}).sort()))throw new Error('Existing option identity cannot be changed. Create a new variant.');
+  const updated=await client.query('UPDATE product_variants SET color_hex=$1,price=$2,cost=$3,cost_code=$4,stock=$5 WHERE id=$6 RETURNING *',[v.colorHex,v.price,v.cost,generateCostCode(v.cost),v.stock,old.id]);
+  await client.query('COMMIT');res.json({message:'Variant updated',variant:updated.rows[0]});
+ }catch(err){await client.query('ROLLBACK');res.status(400).json({error:err.message});}finally{client.release();}
 });
 
 app.get("/variant/:id", async (req, res) => {
@@ -1078,6 +955,10 @@ app.get("/variant/:id", async (req, res) => {
         v.id AS variant_id,
         v.product_id,
         v.size,
+        v.color,
+        v.color_hex,
+        v.attributes,
+        ${variantImageColorSQL},
         v.sku,
         COALESCE(v.price, p.price) AS price,
         COALESCE(v.cost, p.cost, 0) AS cost,
@@ -1108,10 +989,10 @@ app.get("/product/:id/variants", async (req, res) => {
 
     const result = await db.query(
       `
-      SELECT *
-      FROM product_variants
-      WHERE product_id = $1
-      ORDER BY id ASC
+      SELECT v.*, ${variantImageColorSQL}
+      FROM product_variants v
+      WHERE v.product_id = $1
+      ORDER BY v.id ASC
       `,
       [productId],
     );
@@ -1122,87 +1003,145 @@ app.get("/product/:id/variants", async (req, res) => {
   }
 });
 
-app.post("/add-variant", async (req, res) => {
-  try {
-    const { product_id, size, sku, price, cost, stock } = req.body;
-
-    const sizeStock = Number(stock || 0);
-
-    const productResult = await db.query(
-      "SELECT stock FROM products WHERE id = $1",
-      [product_id],
-    );
-
-    if (productResult.rows.length === 0) {
-      return res.json({ error: "Product not found" });
-    }
-
-    const totalProductStock = Number(productResult.rows[0].stock || 0);
-
-    const usedResult = await db.query(
-      `
-      SELECT COALESCE(SUM(stock), 0) AS used_stock
-      FROM product_variants
-      WHERE product_id = $1
-        AND size <> $2
-      `,
-      [product_id, size],
-    );
-
-    const usedStockOtherSizes = Number(usedResult.rows[0].used_stock || 0);
-    const newTotalSizeStock = usedStockOtherSizes + sizeStock;
-
-    if (newTotalSizeStock > totalProductStock) {
-      return res.json({
-        error:
-          "Size stock cannot exceed product total stock. Total stock: " +
-          totalProductStock +
-          ", already allocated: " +
-          usedStockOtherSizes,
-      });
-    }
-
-    const costCode = generateCostCode(cost);
-
-    const result = await db.query(
-      `
-      INSERT INTO product_variants
-      (product_id, size, sku, price, cost, cost_code, stock)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-      ON CONFLICT (product_id, size)
-      DO UPDATE SET
-        sku = EXCLUDED.sku,
-        price = EXCLUDED.price,
-        cost = EXCLUDED.cost,
-        cost_code = EXCLUDED.cost_code,
-        stock = EXCLUDED.stock
-      RETURNING *
-      `,
-      [
-        product_id,
-        size,
-        sku || null,
-        price || null,
-        cost || 0,
-        costCode,
-        sizeStock,
-      ],
-    );
-
-    res.json({
-      message: "Variant saved",
-      variant: result.rows[0],
-    });
-  } catch (err) {
-    res.json({ error: err.message });
+// New product/variant writes validate the entire batch before any inventory changes.
+function nonnegativeNumber(value, fallback, integer=false) {
+  const raw = value === '' || value == null ? fallback : value;
+  if (raw === '' || raw == null || typeof raw === 'boolean' || !['string','number'].includes(typeof raw)) throw new Error('Invalid quantity or price.');
+  const n=Number(raw);
+  if(!Number.isFinite(n)||n<0||(integer&&(!Number.isSafeInteger(n)||n>2147483647))) throw new Error('Invalid quantity or price.');
+  return n;
+}
+function parseAttributes(input) {
+  if(input==null)return {};
+  if(typeof input!=='object'||Array.isArray(input)||Object.keys(input).length>4)throw new Error('A variant supports up to four custom attributes.');
+  const entries=[];const used=new Set();
+  for(const [rawKey,rawValue] of Object.entries(input)) {
+    const key=rawKey.trim().toLowerCase();
+    const value=typeof rawValue==='string'?rawValue.trim():'';
+    if(!/^[a-z0-9][a-z0-9 _-]{0,39}$/.test(key)||['size','color','__proto__','constructor','prototype'].includes(key)||used.has(key)||!value||value.length>60)throw new Error('Invalid custom attribute.');
+    used.add(key);entries.push([key,value]);
   }
+  return Object.fromEntries(entries.sort(([a],[b])=>a.localeCompare(b)));
+}
+function parseVariant(input,parent) {
+  if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('Invalid variant.');
+  const size=String(input.size??'').trim(),color=String(input.color??'').trim();
+  const colorHex=String(input.color_hex??'').trim().toUpperCase()||null;
+  if(!size||size.length>100||color.length>100||(colorHex&&!/^#[0-9A-F]{6}$/.test(colorHex)))throw new Error('Invalid size, color or color HEX.');
+  const attributes=parseAttributes(input.attributes);
+  return {size,color,colorHex,attributes,stock:nonnegativeNumber(input.stock,0,true),price:nonnegativeNumber(input.price,parent.price),cost:nonnegativeNumber(input.cost,parent.cost??0)};
+}
+function parsePhotos(changes) {
+  if(changes==null)return [];
+  if(typeof changes!=='object'||Array.isArray(changes)||Object.keys(changes).length>10)throw new Error('Choose at most ten photo changes at a time.');
+  const seen=new Set();const result=[];let total=0;
+  for(const [rawColor,uri] of Object.entries(changes)){
+    let raw=rawColor,slot=1;
+    if(rawColor.startsWith('[')){try{const key=JSON.parse(rawColor);if(Array.isArray(key)&&key.length===2&&typeof key[0]==='string'&&Number.isInteger(key[1])){raw=key[0];slot=key[1];}}catch{ /* old color name */ }}
+    const color=raw.trim().toLowerCase(), key=JSON.stringify([color,slot]);
+    if(color.length>100||slot<1||slot>5||seen.has(key))throw new Error('Invalid or duplicate photo slot.');seen.add(key);
+    if(uri===null){result.push({color,slot,bytes:null});continue;}
+    if(typeof uri!=='string'||uri.length>1398128)throw new Error('Photo exceeds 1 MiB.');
+    const match=/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(uri);
+    if(!match)throw new Error('Only JPEG, PNG and WebP photos are supported.');
+    const bytes=Buffer.from(match[2],'base64');
+    const magic=match[1]==='image/jpeg'?bytes[0]===255&&bytes[1]===216&&bytes[2]===255:match[1]==='image/png'?bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP';
+    total+=bytes.length;if(!magic||bytes.length>1048576||total>10*1024*1024)throw new Error('Invalid photo or total photo size exceeds 10 MiB.');
+    result.push({color,slot,bytes,mime:match[1]});
+  }
+  return result;
+}
+// Server-only credentials. Never expose these through EXPO_PUBLIC variables.
+function photoStorageConfig(){
+ const url=String(process.env.PHOTO_SUPABASE_URL||'').replace(/\/$/,'');
+ const key=process.env.PHOTO_SUPABASE_SECRET_KEY||process.env.PHOTO_SUPABASE_SERVICE_ROLE_KEY;
+ const bucket=process.env.PHOTO_SUPABASE_BUCKET||'pos-product-photos';
+ if(localTest&&!url&&!key&&process.env.PHOTO_STORAGE_MODE==='database')return null;
+ if(localTest)throw new Error("Local security test must use database photo mode with no cloud credentials.");
+ if(!/^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(url)||!key||!/^[a-zA-Z0-9_-]{1,63}$/.test(bucket))throw new Error('Configure private staging photo storage on the backend first.');
+ return {url,key,bucket};
+}
+async function photoStorageRequest(config,path,method,body,mime){
+ const prefix=method==='GET'?'object/authenticated':'object';
+ const response=await fetch(`${config.url}/storage/v1/${prefix}/${config.bucket}/${path.split('/').map(encodeURIComponent).join('/')}`,{method,headers:{apikey:config.key,...(config.key.startsWith("sb_secret_")?{}:{Authorization:`Bearer ${config.key}`}),...(mime?{'Content-Type':mime}:{}),...(method==='POST'?{'x-upsert':'false'}:{})},...(body?{body}:{}),signal:AbortSignal.timeout(20000)});
+ if(!response.ok)throw new Error('Private photo storage request failed ('+response.status+').');
+ return response;
+}
+async function savePhotos(client,productId,photos) {
+  for(const photo of photos){
+    if(photo.bytes===null){await client.query('DELETE FROM product_images WHERE product_id=$1 AND color=$2 AND slot=$3',[productId,photo.color,photo.slot]);continue;}
+    if(photo.color){const matches=await client.query('SELECT 1 FROM product_variants WHERE product_id=$1 AND lower(color)=$2 LIMIT 1',[productId,photo.color]);if(!matches.rows.length)throw new Error('Photo color must match a saved variant.');}
+    const metadata = await require('sharp')(photo.bytes,{limitInputPixels:2560000}).metadata();
+    if (!metadata.width || !metadata.height || metadata.width>1600 || metadata.height>1600 || (metadata.pages||1)>1 || metadata.format!==photo.mime.split('/')[1]) throw new Error('Invalid photo dimensions or format. Maximum 1600 pixels per side.');
+    let path=null;
+    const config=photoStorageConfig();
+    if(config){path=`products/${productId}/${require('node:crypto').randomUUID()}.${photo.mime.split('/')[1]}`;await photoStorageRequest(config,path,'POST',photo.bytes,photo.mime);}
+    // Immutable object paths prevent a rolled-back edit from overwriting the prior image.
+    // Unreferenced objects are retained for manual, offline reconciliation after backup.
+    await client.query(`INSERT INTO product_images(product_id,color,slot,mime_type,image_bytes,storage_path) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(product_id,color,slot) DO UPDATE SET mime_type=EXCLUDED.mime_type,image_bytes=EXCLUDED.image_bytes,storage_path=EXCLUDED.storage_path,updated_at=now()`,[productId,photo.color,photo.slot,photo.mime,path?null:photo.bytes,path]);
+  }
+}
+async function insertVariants(client,parent,inputs){
+  if(!Array.isArray(inputs)||!inputs.length||inputs.length>300)throw new Error('Enter 1â€“300 variants.');
+  const variants=inputs.map(v=>parseVariant(v,parent));
+  const existing=await client.query('SELECT COALESCE(SUM(stock),0) AS allocated FROM product_variants WHERE product_id=$1',[parent.id]);
+  if(variants.reduce((sum,v)=>sum+v.stock,0)+Number(existing.rows[0].allocated)>Number(parent.stock))throw new Error('Variant quantities exceed unallocated product stock.');
+  const result=[];
+  for(const v of variants){
+    const row=await client.query(`INSERT INTO product_variants(product_id,size,color,color_hex,attributes,price,cost,cost_code,stock) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9) RETURNING *`,[parent.id,v.size,v.color,v.colorHex,JSON.stringify(v.attributes),v.price,v.cost,generateCostCode(v.cost),v.stock]);
+    const saved=row.rows[0];const sku=`${parent.id}-V${saved.id}`;
+    await client.query('UPDATE product_variants SET sku=$1 WHERE id=$2',[sku,saved.id]);result.push({...saved,sku});
+  }
+  return result;
+}
+// Product-image rows are not included in list/cache payloads.
+const variantImageColorSQL=`CASE WHEN v.color<>'' AND EXISTS(SELECT 1 FROM product_images im WHERE im.product_id=v.product_id AND im.color=lower(v.color)) THEN lower(v.color) WHEN EXISTS(SELECT 1 FROM product_images im WHERE im.product_id=v.product_id AND im.color='') THEN '' ELSE NULL END AS image_color`;
+const productImageSQL=`CASE WHEN EXISTS(SELECT 1 FROM product_images im WHERE im.product_id=p.id AND im.color='') THEN '' ELSE NULL END AS image_color, ARRAY(SELECT jsonb_build_array(color,slot)::text FROM product_images im WHERE im.product_id=p.id ORDER BY color,slot) AS image_colors`;
+app.get('/product-image/:id',async(req,res)=>{
+ try{const color=String(req.query.color??'').trim().toLowerCase();const slot=req.query.slot==null?null:Number(req.query.slot);if(!/^\d+$/.test(req.params.id)||color.length>100||(slot!==null&&(!Number.isInteger(slot)||slot<1||slot>5)))return res.sendStatus(400);
+ const result=await db.query('SELECT mime_type,image_bytes,storage_path FROM product_images WHERE product_id=$1 AND color=$2 AND ($3::integer IS NULL OR slot=$3) ORDER BY slot LIMIT 1',[req.params.id,color,slot]);if(!result.rows.length)return res.sendStatus(404);
+ const row=result.rows[0];let bytes=row.image_bytes;
+ if(row.storage_path){const config=photoStorageConfig();if(!config)throw new Error('Cloud storage not configured.');const response=await photoStorageRequest(config,row.storage_path,'GET');bytes=Buffer.from(await response.arrayBuffer());}
+ if(!bytes||bytes.length>1048576)throw new Error('Invalid stored photo.');
+ res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control','private, no-store');
+ if(req.query.thumb==='1'){
+   const thumbnail=await require('sharp')(bytes,{limitInputPixels:16000000}).rotate().resize(320,320,{fit:'inside',withoutEnlargement:true}).flatten({background:'#ffffff'}).jpeg({quality:78}).toBuffer();
+   return res.type('image/jpeg').send(thumbnail);
+ }
+ res.type(row.mime_type).send(bytes);
+ }catch(err){res.sendStatus(500);}
+});
+
+app.post('/add-variants', async (req,res) => {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const parent = await client.query('SELECT * FROM products WHERE id=$1 FOR UPDATE',[req.body.product_id]);
+    if (!parent.rows.length) throw new Error('Product not found.');
+    const variants = await insertVariants(client,parent.rows[0],req.body.variants);
+    await client.query('COMMIT');
+    res.json({message:'Variants saved',variants});
+  } catch(err) { await client.query('ROLLBACK'); res.status(400).json({error:err.code==='23505'?'A variant combination already exists. No variants were saved.':err.message}); }
+  finally { client.release(); }
+});
+app.post('/add-variant', async (req,res) => {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const parent = await client.query('SELECT * FROM products WHERE id=$1 FOR UPDATE',[req.body.product_id]);
+    if (!parent.rows.length) throw new Error('Product not found.');
+    const [variant] = await insertVariants(client,parent.rows[0],[req.body]);
+    await client.query('COMMIT');
+    res.json({message:'Variant saved',variant});
+  } catch(err) { await client.query('ROLLBACK'); res.status(400).json({error:err.code==='23505'?'Variant already exists. Existing stock was not changed.':err.message}); }
+  finally { client.release(); }
 });
 
 app.get("/product-qr/:id", async (req, res) => {
   try {
     const id = req.params.id;
 
-    const result = await db.query("SELECT * FROM products WHERE id = $1", [id]);
+    const result = await db.query(`SELECT p.*, ${productImageSQL} FROM products p WHERE p.id=$1`, [id]);
 
     if (result.rows.length === 0) {
       return res.json({ error: "Product not found" });
@@ -1228,7 +1167,8 @@ app.get("/product-qr/:id", async (req, res) => {
 app.post("/add-stock/:id", async (req, res) => {
   try {
     const id = req.params.id;
-    const { qty } = req.body;
+    const qty = nonnegativeNumber(req.body.qty,undefined,true);
+    if(qty<=0)throw new Error("Quantity must be positive.");
 
     const result = await db.query(
       `
@@ -1253,52 +1193,21 @@ app.post("/add-stock/:id", async (req, res) => {
   }
 });
 
-app.put("/update-product/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-    const { name, gender, category, subcategory, price, stock, cost } =
-      req.body;
-
-    const costCode = generateCostCode(cost);
-
-    const result = await db.query(
-      `
-  UPDATE products
-  SET name = $1,
-      gender = $2,
-      category = $3,
-      subcategory = $4,
-      price = $5,
-      stock = $6,
-      cost = $7,
-      cost_code = $8
-  WHERE id = $9
-  RETURNING *
-  `,
-      [
-        name,
-        gender || null,
-        category || null,
-        subcategory || null,
-        price,
-        stock,
-        cost || 0,
-        costCode,
-        id,
-      ],
-    );
-
-    if (result.rows.length === 0) {
-      return res.json({ error: "Product not found" });
-    }
-
-    res.json({
-      message: "Product updated",
-      product: result.rows[0],
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
+app.put("/update-product/:id",async(req,res)=>{
+ const client=await db.connect();
+ try{
+  const {name,gender,category,subcategory,price,stock,cost,photoChanges}=req.body;
+  const photos=parsePhotos(photoChanges);
+  const qty=nonnegativeNumber(stock,undefined,true),selling=nonnegativeNumber(price,undefined),purchase=nonnegativeNumber(cost,0);
+  if(!String(name||'').trim())throw new Error('Product name required.');
+  await client.query('BEGIN');
+  const parent=await client.query('SELECT id FROM products WHERE id=$1 FOR UPDATE',[req.params.id]);if(!parent.rows.length)throw new Error('Product not found.');
+  const used=await client.query('SELECT coalesce(sum(stock),0) AS allocated FROM product_variants WHERE product_id=$1',[req.params.id]);
+  if(qty<Number(used.rows[0].allocated))throw new Error('Total stock cannot be lower than stock allocated to variants. Edit the variant quantities first.');
+  const result=await client.query(`UPDATE products SET name=$1,gender=$2,category=$3,subcategory=$4,price=$5,stock=$6,cost=$7,cost_code=$8 WHERE id=$9 RETURNING *`,[String(name).trim(),gender||null,category||null,subcategory||null,selling,qty,purchase,generateCostCode(purchase),req.params.id]);
+  await savePhotos(client,req.params.id,photos);
+  await client.query('COMMIT');res.json({message:'Product updated',product:result.rows[0]});
+ }catch(err){await client.query('ROLLBACK');res.status(400).json({error:err.message});}finally{client.release();}
 });
 
 app.post("/return-bill-item", async (req, res) => {
@@ -1320,13 +1229,18 @@ app.post("/return-bill-item", async (req, res) => {
 
     const returnQty = Number(qty || 0);
 
-    if (!billId || !billItemId || returnQty <= 0) {
+    if (!billId || !billItemId || !Number.isSafeInteger(returnQty) || returnQty <= 0) {
       return res.json({
         error: "Bill item and valid return quantity required",
       });
     }
 
     await client.query("BEGIN");
+    if (override) {
+      const approval = await client.query("SELECT approval_reason FROM public.pos_sessions WHERE token_hash=$1 AND approved_bill_id=$2 AND approval_expires_at>now()",[req.sessionHash,billId]);
+      if(req.user.role!=="admin"||!approval.rows.length)throw new Error("Administrator approval required for this bill");
+      req.approvedReturnReason=approval.rows[0].approval_reason;
+    }
 
     const itemResult = await client.query(
       `
@@ -1648,15 +1562,15 @@ app.post("/return-bill-item", async (req, res) => {
     );
 
     if (shouldRestock && selectedCondition === "good") {
+      if(!item.product_id)throw new Error('Historical product ID missing; cannot safely restock.');
+      const parentLock=await client.query('SELECT id FROM products WHERE id=$1 FOR UPDATE',[item.product_id]);
+      if(!parentLock.rows.length)throw new Error('Historical product missing; cannot safely restock.');
       if (item.variant_id) {
-        await client.query(
-          `
-          UPDATE product_variants
-          SET stock = stock + $1
-          WHERE id = $2
-          `,
-          [returnQty, item.variant_id],
+        const restored = await client.query(
+          `UPDATE product_variants SET stock = stock + $1 WHERE id = $2 AND product_id=$3 RETURNING id`,
+          [returnQty, item.variant_id,item.product_id],
         );
+        if(!restored.rows.length)throw new Error('Historical variant missing; cannot safely restock.');
       }
 
       if (item.product_id) {
@@ -1695,11 +1609,11 @@ app.post("/return-bill-item", async (req, res) => {
         item_condition,
         restocked,
         admin_override,
-        override_reason
+        override_reason, color, variant_attributes
       )
       VALUES
       ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, (SELECT color FROM bill_items WHERE id=$2), (SELECT variant_attributes FROM bill_items WHERE id=$2))
       RETURNING *
       `,
       [
@@ -1723,10 +1637,11 @@ app.post("/return-bill-item", async (req, res) => {
         selectedCondition,
         shouldRestock && selectedCondition === "good",
         override ? true : false,
-        overrideReason || null,
+        req.approvedReturnReason || null,
       ],
     );
 
+    await auth.audit(client,req.user,"return_completed",{billItemId,qty:returnQty,override:!!override},billId,null,req.approvedReturnReason||null);
     await client.query("COMMIT");
 
     res.json({
@@ -1757,13 +1672,14 @@ app.get("/products", async (req, res) => {
     const result = await db.query(`
       SELECT
         p.*,
+        ${productImageSQL},
         COALESCE(SUM(v.stock), 0) AS variant_stock,
         COUNT(v.id) AS variant_count,
         p.stock AS display_stock,
         p.stock - COALESCE(SUM(v.stock), 0) AS unallocated_stock,
         STRING_AGG(
           CASE 
-            WHEN v.id IS NOT NULL THEN v.size || ': ' || v.stock
+            WHEN v.id IS NOT NULL THEN v.size || CASE WHEN v.color <> '' THEN ' / ' || v.color ELSE '' END || CASE WHEN v.attributes<>'{}'::jsonb THEN ' / ' || (SELECT string_agg(key||': '||value, ' / ' ORDER BY key) FROM jsonb_each_text(v.attributes)) ELSE '' END || ': ' || v.stock
             ELSE NULL
           END,
           ', '
@@ -1781,37 +1697,12 @@ app.get("/products", async (req, res) => {
   }
 });
 
-app.delete("/delete-product/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-
-    const usedResult = await db.query(
-      "SELECT id FROM bill_items WHERE product_id = $1 LIMIT 1",
-      [id],
-    );
-
-    if (usedResult.rows.length > 0) {
-      return res.json({
-        error: "Cannot delete this product because it has sales history",
-      });
-    }
-
-    const result = await db.query(
-      "DELETE FROM products WHERE id = $1 RETURNING *",
-      [id],
-    );
-
-    if (result.rows.length === 0) {
-      return res.json({ error: "Product not found" });
-    }
-
-    res.json({
-      message: "Product deleted",
-      product: result.rows[0],
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
+app.delete("/delete-product/:id", async (req,res)=>{
+ const client=await db.connect();try{await client.query('BEGIN');
+ const parent=await client.query('SELECT id FROM products WHERE id=$1 FOR UPDATE',[req.params.id]);if(!parent.rows.length)throw new Error('Product not found');
+ const used=await client.query('SELECT id FROM bill_items WHERE product_id=$1 LIMIT 1',[req.params.id]);if(used.rows.length)throw new Error('Cannot delete this product because it has sales history');
+ const result=await client.query('DELETE FROM products WHERE id=$1 RETURNING *',[req.params.id]);await client.query('COMMIT');res.json({message:'Product deleted',product:result.rows[0]});
+ }catch(err){await client.query('ROLLBACK');res.status(400).json({error:err.message});}finally{client.release();}
 });
 
 app.get("/product/:id", async (req, res) => {
@@ -1866,188 +1757,30 @@ app.get("/bills", async (req, res) => {
   }
 });
 
-app.post("/login", async (req, res) => {
-  try {
-    const { username, password } = req.body;
-
-    const result = await db.query(
-      "SELECT * FROM users WHERE username = $1 AND password = $2",
-      [username, password],
-    );
-
-    if (result.rows.length === 0) {
-      return res.json({ error: "Invalid login" });
-    }
-
-    res.json({
-      message: "Login success",
-      user: result.rows[0],
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
-});
-
-app.put("/change-admin-account", async (req, res) => {
-  try {
-    const {
-      currentUsername,
-      currentPassword,
-      newUsername,
-      newPassword,
-    } = req.body;
-
-    if (!currentUsername || !currentPassword) {
-      return res.status(400).json({
-        error: "Current username and password are required",
-      });
-    }
-
-    if (!newUsername && !newPassword) {
-      return res.status(400).json({
-        error: "Enter a new username or new password",
-      });
-    }
-
-    const currentUser = await db.query(
-      `
-      SELECT id, username, password, role
-      FROM users
-      WHERE username = $1
-        AND password = $2
-        AND role = 'admin'
-      `,
-      [currentUsername, currentPassword],
-    );
-
-    if (currentUser.rows.length === 0) {
-      return res.status(401).json({
-        error: "Current username or password is incorrect",
-      });
-    }
-
-    const adminId = currentUser.rows[0].id;
-
-    const usernameToSave =
-      newUsername?.trim() || currentUsername;
-
-    const passwordToSave =
-      newPassword || currentPassword;
-
-    const duplicate = await db.query(
-      `
-      SELECT id
-      FROM users
-      WHERE username = $1
-        AND id <> $2
-      `,
-      [usernameToSave, adminId],
-    );
-
-    if (duplicate.rows.length > 0) {
-      return res.status(409).json({
-        error: "Username already exists",
-      });
-    }
-
-    const updated = await db.query(
-      `
-      UPDATE users
-      SET username = $1,
-          password = $2
-      WHERE id = $3
-      RETURNING id, username, role, created_at
-      `,
-      [usernameToSave, passwordToSave, adminId],
-    );
-
-    res.json({
-      message: "Admin account updated successfully",
-      user: updated.rows[0],
-    });
-  } catch (err) {
-    console.log("CHANGE ADMIN ACCOUNT ERROR:", err);
-
-    res.status(500).json({
-      error: err.message,
-    });
-  }
-});
+app.post("/login", auth.login);
+app.post("/logout", auth.logout);
+app.put("/change-admin-account", auth.change);
 
 app.post("/add-product", async (req, res) => {
+  const client = await db.connect();
   try {
-    const { name, gender, category, subcategory, price, stock, cost } =
-      req.body;
-
-    const costCode = generateCostCode(cost);
-
-    const result = await db.query(
-      `
-  INSERT INTO products
-  (name, gender, category, subcategory, price, stock, cost, cost_code)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-  RETURNING *
-  `,
-      [
-        name,
-        gender || null,
-        category || null,
-        subcategory || null,
-        price,
-        stock,
-        cost || 0,
-        costCode,
-      ],
-    );
-
-    const product = result.rows[0];
-    const productId = product.id;
-
-    const qrData = `product:${productId}`;
-
-    QRCode.toDataURL(qrData, (err, qrImage) => {
-      if (err) {
-        return res.json({ error: err.message });
-      }
-
-      res.json({
-        message: "Product saved",
-        product,
-        productId,
-        costCode,
-        qr: qrImage,
-      });
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
+    const {name,gender,category,subcategory,price,stock,cost,variants,photoChanges}=req.body;
+    const photos=parsePhotos(photoChanges);
+    if (!String(name||'').trim() || !Number.isSafeInteger(Number(stock)) || Number(stock)<0 || Number(stock)>2147483647 || price==null || price==='' || !Number.isFinite(Number(price)) || Number(price)<0 || !Number.isFinite(Number(cost||0)) || Number(cost||0)<0) throw new Error('Invalid product details.');
+    await client.query('BEGIN');
+    const costCode=generateCostCode(cost);
+    const result=await client.query(`INSERT INTO products (name,gender,category,subcategory,price,stock,cost,cost_code) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,[String(name).trim(),gender||null,category||null,subcategory||null,Number(price),Number(stock),Number(cost||0),costCode]);
+    const product=result.rows[0];
+    const savedVariants=variants===undefined?[]:await insertVariants(client,product,variants);
+    await savePhotos(client,product.id,photos);
+    const qr=await QRCode.toDataURL(`product:${product.id}`);
+    await client.query('COMMIT');
+    res.json({message:'Product saved',product,productId:product.id,costCode,qr,variants:savedVariants});
+  } catch(err) { await client.query('ROLLBACK'); res.status(400).json({error:err.code==='23505'?'Duplicate variant combination. Product was not saved.':err.message}); }
+  finally {client.release();}
 });
 
-app.post("/reduce-stock/:id", async (req, res) => {
-  try {
-    const id = req.params.id;
-
-    const check = await db.query("SELECT stock FROM products WHERE id = $1", [
-      id,
-    ]);
-
-    if (check.rows.length === 0) {
-      return res.json({ error: "Product not found" });
-    }
-
-    const stock = check.rows[0].stock;
-
-    if (stock <= 0) {
-      return res.json({ error: "Out of stock" });
-    }
-
-    await db.query("UPDATE products SET stock = stock - 1 WHERE id = $1", [id]);
-
-    res.json({ message: "Stock reduced" });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
-});
+app.post("/reduce-stock/:id", (req,res)=>res.status(410).json({error:"Legacy operation retired. Update POS and use checkout or bill-item returns."}));
 
 app.get("/sales-summary", async (req, res) => {
   try {
@@ -2082,133 +1815,9 @@ app.get("/sales-summary", async (req, res) => {
   }
 });
 
-app.post("/save-bill", async (req, res) => {
-  try {
-    const {
-      items,
-      subtotal,
-      discount,
-      total,
-      customerName,
-      customerPhone,
-      paymentMethod,
-    } = req.body;
+app.post("/save-bill", (req,res)=>res.status(410).json({error:"Legacy operation retired. Update POS and use checkout or bill-item returns."}));
 
-    const billResult = await db.query(
-      `
-      INSERT INTO bills
-      (subtotal, discount, total, customer_name, customer_phone, payment_method)
-      VALUES ($1, $2, $3, $4, $5, $6)
-      RETURNING id
-      `,
-      [
-        subtotal,
-        discount,
-        total,
-        customerName || null,
-        customerPhone || null,
-        paymentMethod || "Cash",
-      ],
-    );
-
-    const billId = billResult.rows[0].id;
-
-    for (const item of items) {
-      await client.query(
-        `
-  INSERT INTO bill_items
-  (
-    bill_id,
-    product_id,
-    variant_id,
-    product_name,
-    size,
-    qty,
-    price,
-    cost,
-    item_discount,
-    line_subtotal,
-    line_total
-  )
-  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-  `,
-        [
-          billId,
-          item.product_id || item.id,
-          item.variant_id || null,
-          item.name,
-          item.size || null,
-          item.qty || 1,
-          item.price,
-          item.cost || 0,
-          item.itemDiscount || 0,
-          item.lineSubtotal || Number(item.price || 0) * Number(item.qty || 1),
-          item.lineTotal ||
-            (Number(item.price || 0) - Number(item.itemDiscount || 0)) *
-              Number(item.qty || 1),
-        ],
-      );
-    }
-
-    res.json({
-      message: "Bill saved",
-      billId,
-    });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
-});
-
-app.post("/return-item", async (req, res) => {
-  try {
-    const { billId, productName, override } = req.body;
-
-    const blockedItems = ["white dress", "cut pieces"];
-
-    if (!override) {
-      const billCheck = await db.query(
-        "SELECT * FROM bills WHERE id = $1 AND return_deadline >= CURRENT_DATE",
-        [billId],
-      );
-
-      if (billCheck.rows.length === 0) {
-        return res.json({ message: "Return period expired" });
-      }
-
-      if (blockedItems.includes(productName.toLowerCase())) {
-        return res.json({ message: "Item not returnable" });
-      }
-    }
-
-    const productResult = await db.query(
-      "SELECT price FROM products WHERE name = $1",
-      [productName],
-    );
-
-    if (productResult.rows.length === 0) {
-      return res.json({ message: "Product not found" });
-    }
-
-    const price = productResult.rows[0].price;
-
-    await db.query("UPDATE products SET stock = stock + 1 WHERE name = $1", [
-      productName,
-    ]);
-
-    await db.query(
-      `
-      INSERT INTO returns
-      (bill_id, product_name, price, override_used)
-      VALUES ($1, $2, $3, $4)
-      `,
-      [billId, productName, price, override || false],
-    );
-
-    res.json({ message: "Return processed successfully" });
-  } catch (err) {
-    res.json({ error: err.message });
-  }
-});
+app.post("/return-item", (req,res)=>res.status(410).json({error:"Legacy operation retired. Update POS and use checkout or bill-item returns."}));
 
 app.get("/today-sales", async (req, res) => {
   try {
@@ -2374,9 +1983,11 @@ app.post("/checkout", async (req, res) => {
       storeCreditUsed,
     } = req.body;
 
+    if(!Array.isArray(items)||!items.length)throw new Error('Checkout requires items.');
     await client.query("BEGIN");
 
     if (offlineRef) {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))',[String(offlineRef)]);
       const existingBill = await client.query(
         `
     SELECT 
@@ -2403,6 +2014,7 @@ app.post("/checkout", async (req, res) => {
       }
     }
 
+    validateCheckoutPermissions(req.user.role,validateCheckoutAmounts(req.body));
     const billTotal = Number(total || 0);
 
     const appliedStoreCredit = Math.min(
@@ -2448,6 +2060,7 @@ app.post("/checkout", async (req, res) => {
         [customerPhone],
       );
 
+      if(Number(oldDuePayment||0)>Number(existingCustomer.rows[0]?.total_due||0))throw new Error("Old due payment exceeds outstanding balance");
       if (appliedStoreCredit > 0) {
         if (existingCustomer.rows.length === 0) {
           throw new Error("Customer not found. Cannot use store credit");
@@ -2539,17 +2152,22 @@ app.post("/checkout", async (req, res) => {
       );
     }
 
-    const itemCostMap = {};
+    const itemCostMap = Object.create(null);
 
     for (const item of items) {
-      const qty = Number(item.qty || 1);
+      const qty = Number(item.qty ?? 1);
+      if (!Number.isSafeInteger(qty) || qty <= 0) throw new Error("Invalid checkout quantity.");
 
       if (item.variant_id) {
+        const parentLock = await client.query('SELECT id FROM products WHERE id=$1 FOR UPDATE',[item.product_id || item.id]);
+        if(!parentLock.rows.length)throw new Error('Product not found.');
         const stockResult = await client.query(
           `
     SELECT 
       v.stock,
-      v.cost,
+      COALESCE(v.cost,p.cost,0) AS cost,
+      COALESCE(v.price,p.price) AS catalog_price,
+      v.size,v.color,v.attributes,p.name AS catalog_name,
       v.product_id,
       p.stock AS product_stock
     FROM product_variants v
@@ -2567,7 +2185,13 @@ app.post("/checkout", async (req, res) => {
         const variantStock = Number(stockResult.rows[0].stock);
         const productStock = Number(stockResult.rows[0].product_stock);
         const productId = stockResult.rows[0].product_id;
+        if (String(item.product_id || item.id) !== String(productId)) throw new Error("Variant does not belong to this product.");
 
+        const catalog=stockResult.rows[0];
+        if(cents(item.price,"unit price")!==cents(catalog.catalog_price,"catalog price"))throw new Error("Product price changed. Review this bill before retrying.");
+        const attrs=Object.entries(catalog.attributes||{}).map(([k,v])=>`${k}: ${v}`).join(" / ");
+        item.name=`${catalog.catalog_name} (${[catalog.size||"ONE SIZE",catalog.color,attrs].filter(Boolean).join(" / ")})`;
+        item.size=catalog.size;
         if (variantStock < qty) {
           throw new Error(
             item.name +
@@ -2595,10 +2219,10 @@ app.post("/checkout", async (req, res) => {
           [qty, productId],
         );
 
-        itemCostMap[item.variant_id] = Number(stockResult.rows[0].cost || 0);
+        itemCostMap[`v:${item.variant_id}`] = Number(stockResult.rows[0].cost || 0);
       } else {
         const stockResult = await client.query(
-          "SELECT stock, cost FROM products WHERE id = $1 FOR UPDATE",
+          "SELECT stock, cost, price AS catalog_price, name AS catalog_name FROM products WHERE id = $1 FOR UPDATE",
           [item.id],
         );
 
@@ -2606,7 +2230,12 @@ app.post("/checkout", async (req, res) => {
           throw new Error(item.name + " not found");
         }
 
+        if(item.product_id!=null&&String(item.product_id)!==String(item.id))throw new Error("Product identity mismatch");
+        if(cents(item.price,"unit price")!==cents(stockResult.rows[0].catalog_price,"catalog price"))throw new Error("Product price changed. Review this bill before retrying.");
+        item.name=stockResult.rows[0].catalog_name;item.size=null;
         const stock = Number(stockResult.rows[0].stock);
+        const allocated = await client.query('SELECT COALESCE(SUM(stock),0) AS allocated FROM product_variants WHERE product_id=$1',[item.id]);
+        if(stock-Number(allocated.rows[0].allocated)<qty)throw new Error('Select the exact variant; insufficient unallocated stock.');
 
         if (stock < qty) {
           throw new Error(item.name + " only has " + stock + " left");
@@ -2617,7 +2246,7 @@ app.post("/checkout", async (req, res) => {
           [qty, item.id],
         );
 
-        itemCostMap[item.id] = Number(stockResult.rows[0].cost || 0);
+        itemCostMap[`p:${item.id}`] = Number(stockResult.rows[0].cost || 0);
       }
     }
 
@@ -2682,10 +2311,8 @@ RETURNING id
     SELECT id, due_amount
     FROM bills
     WHERE customer_id = $1
-      AND due_amount > 0
-    ORDER BY
-      CASE WHEN id = $2 THEN 1 ELSE 0 END,
-      created_at ASC
+      AND due_amount > 0 AND id <> $2
+    ORDER BY created_at ASC
     FOR UPDATE
     `,
         [customerId, billId],
@@ -2728,6 +2355,7 @@ RETURNING id
         remainingOldDuePayment -= applied;
       }
 
+      if(remainingOldDuePayment>0.005)throw new Error("Old due amount changed. Review payment.");
       const duePointsEarned = Math.floor(oldDuePayAmount / 100);
 
       await client.query(
@@ -2750,39 +2378,16 @@ RETURNING id
     }
 
     for (const item of items) {
-      const costKey = item.variant_id || item.id;
+      const costKey = item.variant_id ? `v:${item.variant_id}` : `p:${item.id}`;
 
       const itemQty = Number(item.qty || 1);
       const itemPrice = Number(item.price || 0);
 
       const itemDiscount = Number(item.itemDiscount || item.item_discount || 0);
 
-      const safeItemDiscount =
-        itemDiscount > itemPrice ? itemPrice : itemDiscount;
-
-      const givenLineSubtotal = Number(
-        item.lineSubtotal || item.line_subtotal || 0,
-      );
-
-      const givenLineTotal = Number(item.lineTotal || item.line_total || 0);
-
-      const lineSubtotal =
-        givenLineSubtotal > 0 ? givenLineSubtotal : itemPrice * itemQty;
-
-      /*const lineTotal =
-        givenLineTotal > 0
-          ? givenLineTotal
-          : Math.max(itemPrice - safeItemDiscount, 0) * itemQty;*/
-
-          const lineTotal =
-  givenLineTotal > 0
-    ? givenLineTotal
-    : Math.max(
-        itemPrice * itemQty - safeItemDiscount,
-        0
-      );
-
-
+      const safeItemDiscount = itemDiscount;
+      const lineSubtotal = itemPrice * itemQty;
+      const lineTotal = lineSubtotal - safeItemDiscount;
 
       await client.query(
         `
@@ -2798,9 +2403,9 @@ RETURNING id
       cost,
       item_discount,
       line_subtotal,
-      line_total
+      line_total, color, variant_attributes
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, (SELECT color FROM product_variants WHERE id=$3), (SELECT attributes FROM product_variants WHERE id=$3))
     `,
         [
           billId,
@@ -2818,6 +2423,7 @@ RETURNING id
       );
     }
 
+    await auth.audit(client,req.user,"checkout_completed",{},billId);
     await client.query("COMMIT");
 
     res.json({
@@ -2950,7 +2556,7 @@ app.post("/pay-due", async (req, res) => {
   try {
     const { customerId, amount, paymentMethod, note } = req.body;
 
-    const payAmount = Number(amount || 0);
+    const payAmount = cents(amount,"due payment")/100;
 
     if (!customerId || payAmount <= 0) {
       return res.json({ error: "Customer and valid amount required" });
@@ -3038,6 +2644,7 @@ app.post("/pay-due", async (req, res) => {
       remainingPayment -= applied;
     }
 
+    if(remainingPayment>0.005)throw new Error("Outstanding bills do not match customer due. Review payment.");
     const pointsEarned = Math.floor(payAmount / 100);
 
     const updatedCustomer = await client.query(
@@ -3055,6 +2662,7 @@ app.post("/pay-due", async (req, res) => {
       updatedCustomer.rows[0].total_due || 0
     );
 
+    await auth.audit(client,req.user,"due_payment_completed",{customerId,amount:payAmount});
     await client.query("COMMIT");
 
     res.json({
@@ -3112,6 +2720,19 @@ app.post("/pay-due", async (req, res) => {
 
 const PORT = process.env.PORT || 5000;
 
-app.listen(PORT, () => {
-  console.log("Server running on port " + PORT);
-});
+async function startServer(){
+ const client=await db.connect();
+ try{
+  await client.query('SELECT token_hash, approved_bill_id FROM public.pos_sessions LIMIT 0');
+  await client.query('SELECT color, attributes FROM public.product_variants LIMIT 0');
+  await client.query('SELECT slot, storage_path FROM public.product_images LIMIT 0');
+  await client.query('SELECT actor_user_id FROM public.audit_logs LIMIT 0');
+  if(!localTest){
+   const result=await client.query('SELECT version FROM public.pos_release_migrations WHERE version=$1',['advanced-security-v1']);
+   if(result.rows.length!==1)throw Error('Release migration marker missing');
+   photoStorageConfig();
+  }
+ }finally{client.release();}
+ app.listen(PORT, localTest ? '127.0.0.1' : '0.0.0.0',()=>console.log('Database connected; POS server running on port '+PORT));
+}
+startServer().catch(()=>{console.error('POS startup blocked: database, TLS or release schema check failed');process.exitCode=1;db.end().catch(()=>{});});

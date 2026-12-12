@@ -1,0 +1,44 @@
+// Local unit/mock test. Does not connect to PostgreSQL or Supabase.
+const assert=require('node:assert/strict');
+const {hashPassword,verifyPassword,newToken,tokenHash,allowed,createAuth,cashierView}=require('./auth.cjs');
+const {validateCheckoutAmounts,validateCheckoutPermissions}=require('./checkout-validation.cjs');
+const reply=()=>({code:200,data:null,headers:{},status(n){this.code=n;return this},set(k,v){this.headers[k]=v;return this},json(v){this.data=v;return this}});
+const req=(method,path,token,body)=>({method,path,body,get:()=>token?'Bearer '+token:''});
+(async()=>{
+ const password='synthetic-test-password';const hash=await hashPassword(password),hash2=await hashPassword(password);
+ assert.notEqual(hash,hash2);assert.ok(await verifyPassword(password,hash));assert.equal(await verifyPassword('wrong',hash),false);assert.equal(await verifyPassword(password,password),false);
+ console.log('PASS: actual scrypt hashing, unique salts, wrong and plaintext password rejection');
+ const token=newToken(),digest=tokenHash(token);assert.equal(token.length,64);assert.notEqual(token,digest);
+ assert.equal(allowed('cashier','GET','/product-image/1'),true);assert.equal(allowed('cashier','POST','/checkout'),true);assert.equal(allowed('cashier','PUT','/update-product/1'),false);assert.equal(allowed('cashier','POST','/return-bill-item'),false);assert.equal(allowed('cashier','GET','/cash-flow'),false);assert.equal(allowed('unknown','GET','/products'),false);
+ assert.deepEqual(cashierView({cost:4,cost_code:'x',totalProfit:2,rows:[{price:10,cost:1}]}),{rows:[{price:10}]});
+ console.log('PASS: token entropy format, role allowlist and cashier cost filtering');
+ let role='cashier',sessionExists=true;const db={query:async(sql,args)=>{assert.ok(sql.includes('pos_sessions'));assert.equal(args[0],digest);return {rows:sessionExists?[{id:1,username:'synthetic',role}]:[]};}};
+ const auth=createAuth(db);let res=reply(),next=false;
+ await auth.middleware(req('GET','/products'),res,()=>next=true);assert.equal(res.code,401);assert.equal(next,false);
+ res=reply();await auth.middleware(req('GET','/products','garbage'),res,()=>next=true);assert.equal(res.code,401);
+ res=reply();await auth.middleware(req('POST','/add-product',token,{role:'admin'}),res,()=>next=true);assert.equal(res.code,403);assert.equal(next,false);
+ res=reply();await auth.middleware(req('GET','/products',token),res,()=>next=true);assert.equal(next,true);res.json([{price:100,cost:50}]);assert.deepEqual(res.data,[{price:100}]);
+ sessionExists=false;next=false;res=reply();await auth.middleware(req('GET','/products',token),res,()=>next=true);assert.equal(res.code,401);assert.equal(next,false);
+ next=false;res=reply();await auth.middleware(req('POST','/login'),res,()=>next=true);assert.equal(next,true);
+ sessionExists=true;next=false;res=reply();await createAuth(db,{allowCashiers:false}).middleware(req('GET','/products',token),res,()=>next=true);assert.equal(res.code,403);assert.equal(next,false);
+ console.log('PASS: anonymous denial, invalid/revoked session denial, role spoof rejection, allowed read and production cashier gate');
+ const queries=[];let issuedDigest;const client={release(){},async query(sql,args){queries.push(sql);if(sql.includes('SELECT id,username,password,role'))return {rows:[{id:1,username:'synthetic',password:hash,role:'admin'}]};if(sql.includes('INSERT INTO public.pos_sessions'))issuedDigest=args[0];return {rows:[]};}};
+ const loginAuth=createAuth({connect:async()=>client});res=reply();await loginAuth.login(req('POST','/login',null,{username:'synthetic',password}),res);assert.equal(res.code,200);assert.equal(res.data.user.role,'admin');assert.equal(Object.hasOwn(res.data.user,'password'),false);assert.equal(tokenHash(res.data.token),issuedDigest);assert.notEqual(res.data.token,issuedDigest);assert.equal(queries.at(-1),'COMMIT');
+ console.log('PASS: login returns sanitized user; only token digest sent to database (mock)');
+ const oldPin=process.env.ADMIN_OVERRIDE_PIN;process.env.ADMIN_OVERRIDE_PIN='58291746';
+ const approvalReq={user:{id:1,role:'admin'},sessionHash:digest,body:{biometricApproved:true,action:'admin_override_return',billId:42,reason:'test'}};
+ res=reply();await loginAuth.approve(approvalReq,res);assert.equal(res.code,403);
+ res=reply();await loginAuth.approve({...approvalReq,user:{id:2,role:'cashier'},body:{...approvalReq.body,pin:'58291746'}},res);assert.equal(res.code,403);
+ res=reply();await loginAuth.approve({...approvalReq,body:{...approvalReq.body,pin:'58291746'}},res);assert.equal(res.data.verified,true);assert.ok(queries.some(q=>q.includes('approved_bill_id=$1')));
+ if(oldPin===undefined)delete process.env.ADMIN_OVERRIDE_PIN;else process.env.ADMIN_OVERRIDE_PIN=oldPin;
+ console.log('PASS: biometric assertion alone rejected; admin PIN creates bill-scoped temporary grant (mock)');
+ res=reply();await loginAuth.change({user:{id:1,role:'admin'},body:{currentUsername:'synthetic',currentPassword:password,newUsername:'synthetic_updated'}},res);assert.equal(res.data.reauthenticate,true);assert.ok(queries.some(q=>q.includes('DELETE FROM public.pos_sessions WHERE user_id=$1')));
+ const logoutQueries=[];const logoutAuth=createAuth({query:async(sql,args)=>{logoutQueries.push([sql,args]);return {rows:[]};}});res=reply();await logoutAuth.logout({sessionHash:digest},res);assert.equal(res.data.message,'Logged out');assert.equal(logoutQueries[0][1][0],digest);
+ console.log('PASS: account change revokes all sessions and logout deletes current session (mock)');
+
+ const bill={items:[{price:100,qty:2,itemDiscount:10,lineSubtotal:200,lineTotal:190}],subtotal:200,discount:20,pointsToRedeem:10,total:160,storeCreditUsed:0,paidAmount:160,paymentMethod:'Cash'};
+ const amounts=validateCheckoutAmounts(bill);assert.equal(amounts.total,16000);assert.throws(()=>validateCheckoutAmounts({...bill,total:1}));assert.throws(()=>validateCheckoutAmounts({...bill,discount:-10}));assert.throws(()=>validateCheckoutAmounts({...bill,paidAmount:161}));assert.throws(()=>validateCheckoutAmounts({...bill,items:[{price:100,qty:2,lineTotal:1}]}));assert.throws(()=>validateCheckoutPermissions('cashier',amounts));assert.doesNotThrow(()=>validateCheckoutPermissions('admin',amounts));
+ const simple=validateCheckoutAmounts({items:[{price:'100.00',qty:1}],subtotal:100,total:100,paymentMethod:'Cash'});assert.doesNotThrow(()=>validateCheckoutPermissions('cashier',simple));
+ console.log('PASS: monetary consistency, invalid totals and restricted cashier adjustments');
+ console.log('All security unit/mock tests passed. Actual database and device tests remain required.');
+})().catch(e=>{console.error(e);process.exitCode=1});

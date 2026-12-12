@@ -1,0 +1,27 @@
+// Offline unit/mock test only. No database/network connection.
+const assert=require('node:assert/strict');const fs=require('node:fs');const vm=require('node:vm');const path=require('node:path');
+const routes=new Map();const app={use(){},listen(){}};for(const method of ['get','post','put','delete','patch'])app[method]=(route,handler)=>routes.set(`${method} ${route}`,handler);
+const client={release(){},async query(){throw Error('Unexpected query')}};class Pool{constructor(){this.first=true;}async connect(){if(this.first){this.first=false;return {release(){},async query(){return {rows:[]}}};}return client;}async end(){}}
+const express=()=>app;express.json=()=>()=>{};
+const sandbox={Buffer,URL,console:{log(){},error(){}},process:{env:{LOCAL_TEST_MODE:"true",DATABASE_URL:"postgresql://postgres@127.0.0.1:55432/pos_recovery_test"}},require(name){if(name==='./release-config.cjs')return {releaseConfig:()=>({local:true,pool:{},origins:[]})};if(name==='./checkout-validation.cjs')return require('./checkout-validation.cjs');if(name==='./auth.cjs')return {createAuth:()=>({middleware(){},approve(){},login(){},logout(){},change(){},audit:async()=>{}})};if(name==='express')return express;if(name==='pg')return {Pool};if(name==='cors')return ()=>()=>{};if(name==='dotenv')return {config(){}};if(name==='qrcode')return {toDataURL:async()=> 'data:image/png;base64,test'};throw Error(name);}};
+vm.createContext(sandbox);vm.runInContext(fs.readFileSync(path.join(__dirname,'server.js'),'utf8'),sandbox);
+const call=(fn,...args)=>sandbox[fn](...args);const parent={id:1,stock:10,price:'2450',cost:'1200'};
+const json=x=>JSON.parse(JSON.stringify(x));
+(async()=>{
+ const a=call('parseVariant',{size:' XL ',color:' Black ',stock:'5',color_hex:'#000000',attributes:{Storage:'128GB'}},parent);assert.equal(a.size,'XL');assert.equal(a.color,'Black');assert.equal(a.stock,5);assert.equal(a.price,2450);assert.deepEqual(json(a.attributes),{storage:'128GB'});console.log('PASS: option normalization and inherited prices');
+ assert.throws(()=>call('parseVariant',{size:'XL',stock:-1},parent));assert.throws(()=>call('parseVariant',{size:'XL',stock:1.5},parent));assert.throws(()=>call('parseVariant',{size:'XL',color_hex:'bad'},parent));assert.throws(()=>call('parseAttributes',{size:'S'}));assert.throws(()=>call('parsePhotos',{'':'data:image/jpeg;base64,AAAA'}));console.log('PASS: invalid stock, attributes, HEX and photo rejection');
+ const photos=call('parsePhotos',{'["Black",2]':'data:image/jpeg;base64,/9j/AA==','["black",1]':null});assert.equal(photos[0].color,'black');assert.equal(photos[0].slot,2);assert.equal(photos[1].slot,1);assert.throws(()=>call('parsePhotos',{'["black",6]':null}));assert.throws(()=>call('parsePhotos',{'black':null,'["BLACK",1]':null}));assert.throws(()=>call('photoStorageConfig'));sandbox.process.env.PHOTO_STORAGE_MODE='database';assert.equal(call('photoStorageConfig'),null);delete sandbox.process.env.PHOTO_STORAGE_MODE;console.log('PASS: photo slot identity, duplicate/limit checks and fail-closed storage configuration');
+ const jpeg=(size)=>{const bytes=Buffer.alloc(size);bytes.set([255,216,255]);return 'data:image/jpeg;base64,'+bytes.toString('base64');};
+ assert.equal(call('parsePhotos',{'':jpeg(1048576)})[0].bytes.length,1048576);
+ assert.throws(()=>call('parsePhotos',{'':jpeg(1048577)}));
+ assert.equal(call('parsePhotos',Object.fromEntries(Array.from({length:10},(_,i)=>['color'+i,jpeg(1048576)]))).length,10);
+ console.log('PASS: 1 MiB photo boundary and ten-photo batch (synthetic headers only)');
+ let queries=[];let id=10;let allocated=0;
+ client.query=async(sql,params)=>{queries.push(sql);if(/SUM\(stock\)/i.test(sql))return {rows:[{allocated}]};if(sql.startsWith('INSERT INTO product_variants'))return {rows:[{id:++id,stock:params[8],color:params[2]}]};if(sql.startsWith('UPDATE product_variants SET sku'))return {rows:[]};throw Error('Unexpected SQL '+sql);};
+ const rows=await call('insertVariants',client,parent,[{size:'XL',color:'Black',stock:3},{size:'XL',color:'White',stock:7}]);assert.equal(rows.length,2);assert.notEqual(rows[0].id,rows[1].id);assert.notEqual(rows[0].sku,rows[1].sku);console.log('PASS: separate colors, variant IDs and generated SKUs (mock database)');
+ queries=[];allocated=8;await assert.rejects(()=>call('insertVariants',client,parent,[{size:'XL',color:'Blue',stock:3}]),/unallocated/);assert.equal(queries.length,1);console.log('PASS: over-allocation rejected before insert (mock database)');
+ queries=[];client.query=async(sql)=>{queries.push(sql);if(sql==='BEGIN'||sql==='ROLLBACK')return {rows:[]};if(sql.startsWith('SELECT * FROM products'))return {rows:[parent]};if(/SUM\(stock\)/i.test(sql))return {rows:[{allocated:0}]};if(sql.startsWith('INSERT INTO product_variants')){const err=Error('duplicate');err.code='23505';throw err;}throw Error('Unexpected query '+sql);};
+ let status=200,body;const res={status(n){status=n;return this},json(v){body=v;return this}};
+ await routes.get('post /add-variants')({body:{product_id:1,variants:[{size:'XL',color:'Black',stock:1}]}},res);assert.equal(status,400);assert.match(body.error,/already exists/);assert.equal(queries.at(-1),'ROLLBACK');assert.ok(!queries.includes('COMMIT'));console.log('PASS: duplicate variant transaction rollback path (mock database)');
+ for(const route of ['post /reduce-stock/:id','post /save-bill','post /return-item']){status=200;await routes.get(route)({},res);assert.equal(status,410);}console.log('PASS: unsafe legacy endpoints blocked');
+})().catch(e=>{console.error(e);process.exitCode=1;});
